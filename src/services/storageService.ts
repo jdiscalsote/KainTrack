@@ -1,4 +1,4 @@
-import { isSupabaseConfigured, supabase } from "../lib/supabaseClient";
+import { isSupabaseConfigured, supabase } from "../lib/supabase";
 import type {
   DailyLog,
   DailyTargets,

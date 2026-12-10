@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
-import type { User } from "@supabase/supabase-js";
-import { Camera, Home, Scale, Target, User as UserIcon } from "lucide-react";
-import { AuthModal } from "./components/AuthModal";
+import { Camera, Home, Loader2, LogOut, Scale, User as UserIcon } from "lucide-react";
+import { AuthScreen } from "./components/auth/AuthScreen";
+import { OnboardingWizard } from "./components/auth/OnboardingWizard";
+import { ProfileModal } from "./components/auth/ProfileModal";
 import { CalorieMacroCard } from "./components/CalorieMacroCard";
 import { CompareView } from "./components/CompareView";
 import { ConfirmationSheet } from "./components/ConfirmationSheet";
 import { DateStrip } from "./components/DateStrip";
-import { GoalsModal } from "./components/GoalsModal";
 import { MealLogSection } from "./components/MealLogSection";
 import { NaturalLanguageBar } from "./components/NaturalLanguageBar";
 import { QuickTrackersRow } from "./components/QuickTrackersRow";
 import { ScannerModal } from "./components/ScannerModal";
-import { isSupabaseConfigured, supabase } from "./lib/supabaseClient";
+import { useAuth } from "./context/AuthContext";
 import { parseNaturalMealText } from "./services/geminiClient";
 import {
   DEFAULT_TARGETS,
@@ -45,17 +45,28 @@ interface DraftModalState {
   previewImageUrl?: string | null;
 }
 
-export default function App() {
+function KainTrackWorkspace() {
+  const { user, profile, signOut } = useAuth();
+
   const [activeTab, setActiveTab] = useState<ActiveTab>("today");
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     toDateKey(new Date())
   );
-  const [user, setUser] = useState<User | null>(null);
   const [syncState, setSyncState] = useState<SyncState>(() =>
     storageService.getSyncState()
   );
 
-  const [targets, setTargets] = useState<DailyTargets>(DEFAULT_TARGETS);
+  const [targets, setTargets] = useState<DailyTargets>(() =>
+    profile
+      ? {
+          calories: profile.daily_calorie_goal,
+          protein_g: profile.protein_goal_g,
+          carbs_g: profile.carbs_goal_g,
+          fat_g: profile.fat_goal_g,
+          water_ml: profile.water_goal_ml,
+        }
+      : DEFAULT_TARGETS
+  );
   const [dailyLog, setDailyLog] = useState<DailyLog>({
     dateKey: selectedDate,
     entries: [],
@@ -70,25 +81,39 @@ export default function App() {
   const [isParsingText, setIsParsingText] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [goalsOpen, setGoalsOpen] = useState(false);
-  const [authOpen, setAuthOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [draftModal, setDraftModal] = useState<DraftModalState | null>(null);
 
-  const loadDayData = useCallback(async (dateKey: string) => {
-    const surroundingKeys = getSurroundingDates(dateKey).map((d) => d.dateKey);
-    const [loadedTargets, log, totals, weights] = await Promise.all([
-      storageService.getTargets(),
-      storageService.getDailyLog(dateKey),
-      storageService.getDateRangeCalorieTotals(surroundingKeys),
-      storageService.getRecentWeightEntries(10),
-    ]);
-    setTargets(loadedTargets);
-    setDailyLog(log);
-    setCalorieTotals(totals);
-    setWeightHistory(weights);
-  }, []);
+  const loadDayData = useCallback(
+    async (dateKey: string) => {
+      const surroundingKeys = getSurroundingDates(dateKey).map(
+        (d) => d.dateKey
+      );
+      const [loadedTargets, log, totals, weights] = await Promise.all([
+        storageService.getTargets(),
+        storageService.getDailyLog(dateKey),
+        storageService.getDateRangeCalorieTotals(surroundingKeys),
+        storageService.getRecentWeightEntries(10),
+      ]);
 
-  // Subscribe to storage sync status and cloud reconciliation updates
+      setTargets(
+        profile
+          ? {
+              calories: profile.daily_calorie_goal,
+              protein_g: profile.protein_goal_g,
+              carbs_g: profile.carbs_goal_g,
+              fat_g: profile.fat_goal_g,
+              water_ml: profile.water_goal_ml,
+            }
+          : loadedTargets
+      );
+      setDailyLog(log);
+      setCalorieTotals(totals);
+      setWeightHistory(weights);
+    },
+    [profile]
+  );
+
   useEffect(() => {
     const unsubSync = storageService.subscribeSync(setSyncState);
     const unsubData = storageService.subscribeData(() => {
@@ -100,46 +125,6 @@ export default function App() {
     };
   }, [selectedDate, loadDayData]);
 
-  // Listen to Supabase Auth session changes
-  useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) {
-      storageService.setActiveUser(null);
-      return;
-    }
-
-    let mounted = true;
-    void supabase.auth.getSession().then(({ data }) => {
-      if (!mounted) return;
-      const nextUser = data.session?.user ?? null;
-      setUser(nextUser);
-      storageService.setActiveUser(nextUser?.id ?? null);
-      if (nextUser) {
-        const keys = getSurroundingDates(selectedDate).map((d) => d.dateKey);
-        void storageService.refreshCloudData(keys);
-      }
-      void loadDayData(selectedDate);
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      const nextUser = session?.user ?? null;
-      setUser(nextUser);
-      storageService.setActiveUser(nextUser?.id ?? null);
-      if (nextUser) {
-        const keys = getSurroundingDates(selectedDate).map((d) => d.dateKey);
-        void storageService.refreshCloudData(keys);
-      }
-      void loadDayData(selectedDate);
-    });
-
-    return () => {
-      mounted = false;
-      subscription.unsubscribe();
-    };
-  }, [selectedDate, loadDayData]);
-
-  // Load local optimistic data immediately on date change + refresh cloud in background
   useEffect(() => {
     void loadDayData(selectedDate);
     if (user) {
@@ -148,20 +133,15 @@ export default function App() {
     }
   }, [selectedDate, user, loadDayData]);
 
-  const refreshTotalsAndWeights = useCallback(
-    async (dateKey: string) => {
-      const surroundingKeys = getSurroundingDates(dateKey).map(
-        (d) => d.dateKey
-      );
-      const [totals, weights] = await Promise.all([
-        storageService.getDateRangeCalorieTotals(surroundingKeys),
-        storageService.getRecentWeightEntries(10),
-      ]);
-      setCalorieTotals(totals);
-      setWeightHistory(weights);
-    },
-    []
-  );
+  const refreshTotalsAndWeights = useCallback(async (dateKey: string) => {
+    const surroundingKeys = getSurroundingDates(dateKey).map((d) => d.dateKey);
+    const [totals, weights] = await Promise.all([
+      storageService.getDateRangeCalorieTotals(surroundingKeys),
+      storageService.getRecentWeightEntries(10),
+    ]);
+    setCalorieTotals(totals);
+    setWeightHistory(weights);
+  }, []);
 
   const handleParseNaturalText = async (text: string) => {
     setIsParsingText(true);
@@ -230,11 +210,6 @@ export default function App() {
     await refreshTotalsAndWeights(selectedDate);
   };
 
-  const handleSaveTargets = async (nextTargets: DailyTargets) => {
-    const saved = await storageService.saveTargets(nextTargets);
-    setTargets(saved);
-  };
-
   const handleLoadSampleDay = async () => {
     const sampleEntries: NewFoodEntry[] = [
       {
@@ -300,15 +275,21 @@ export default function App() {
   );
 
   const latestKnownWeightKg =
-    dailyLog.weightKg ?? weightHistory[0]?.weightKg ?? null;
+    dailyLog.weightKg ??
+    profile?.current_weight_kg ??
+    weightHistory[0]?.weightKg ??
+    null;
 
-  const accountLabel = user
-    ? syncState.status === "offline"
-      ? `Offline (${syncState.pendingCount})`
-      : syncState.status === "syncing"
-        ? "Syncing"
-        : "Account"
-    : "Sign In";
+  const displayName =
+    profile?.full_name?.trim() ||
+    user?.email?.split("@")[0] ||
+    "Account";
+  const initials = displayName
+    .split(" ")
+    .map((p) => p[0])
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
 
   return (
     <div className="min-h-screen bg-[#F7F8F7] text-slate-900 flex flex-col">
@@ -354,28 +335,52 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setGoalsOpen(true)}
-              className="py-1 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+              onClick={() => setProfileOpen(true)}
+              className="py-1 inline-flex items-center gap-2 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
             >
-              Goals
+              {profile?.avatar_url ? (
+                <img
+                  src={profile.avatar_url}
+                  alt={displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-6 h-6 rounded-full object-cover border border-slate-200"
+                />
+              ) : (
+                <span className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-bold inline-flex items-center justify-center">
+                  {initials}
+                </span>
+              )}
+              <span className="max-w-[140px] truncate">{displayName}</span>
             </button>
             <button
               type="button"
-              onClick={() => setAuthOpen(true)}
-              className="py-1 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+              onClick={() => void signOut()}
+              className="py-1 inline-flex items-center gap-1.5 hover:text-rose-600 transition-colors whitespace-nowrap shrink-0"
             >
-              {accountLabel}
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Logout</span>
             </button>
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setAuthOpen(true)}
-              aria-label={user ? "Account and cloud sync" : "Sign in"}
-              className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50"
+              onClick={() => setProfileOpen(true)}
+              aria-label="Open profile and account settings"
+              className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full border border-slate-200 bg-white overflow-hidden"
             >
-              <UserIcon className="w-4 h-4" />
+              {profile?.avatar_url ? (
+                <img
+                  src={profile.avatar_url}
+                  alt={displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-9 h-9 object-cover"
+                />
+              ) : (
+                <span className="text-xs font-bold text-emerald-800">
+                  {initials}
+                </span>
+              )}
             </button>
 
             <button
@@ -397,7 +402,6 @@ export default function App() {
       >
         {activeTab === "today" ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Left Column: Summary Ring, Macros, Water & Weight */}
             <div className="lg:col-span-5 space-y-4 lg:sticky lg:top-22">
               <div className="lg:hidden">
                 <DateStrip
@@ -413,7 +417,7 @@ export default function App() {
                 consumedCarbs={consumed.carbs}
                 consumedFat={consumed.fat}
                 targets={targets}
-                onEditTargets={() => setGoalsOpen(true)}
+                onEditTargets={() => setProfileOpen(true)}
               />
 
               <QuickTrackersRow
@@ -426,7 +430,6 @@ export default function App() {
               />
             </div>
 
-            {/* Right Column: Desktop Date Strip, NL Logger, Meal Log */}
             <div className="lg:col-span-7 space-y-4">
               <div className="hidden lg:block">
                 <DateStrip
@@ -528,12 +531,12 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setGoalsOpen(true)}
+            onClick={() => setProfileOpen(true)}
             className="min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-slate-500 hover:text-slate-800 transition-colors"
           >
-            <Target className="w-5 h-5" />
+            <UserIcon className="w-5 h-5" />
             <span className="text-[11px] font-semibold tracking-tight">
-              Goals
+              Profile
             </span>
           </button>
         </div>
@@ -561,23 +564,40 @@ export default function App() {
         />
       )}
 
-      {goalsOpen && (
-        <GoalsModal
-          targets={targets}
-          weightHistory={weightHistory}
-          onSaveTargets={handleSaveTargets}
-          onClose={() => setGoalsOpen(false)}
-        />
-      )}
-
-      {authOpen && (
-        <AuthModal
-          user={user}
+      {profileOpen && (
+        <ProfileModal
           syncState={syncState}
+          weightHistory={weightHistory}
           onRetrySync={handleRetrySync}
-          onClose={() => setAuthOpen(false)}
+          onWeightUpdated={handleSaveWeight}
+          onClose={() => setProfileOpen(false)}
         />
       )}
     </div>
   );
+}
+
+export default function App() {
+  const { session, profile, loading, isPasswordRecovery } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#F7F8F7] flex flex-col items-center justify-center gap-3 px-4">
+        <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+        <p className="text-sm font-medium text-slate-600">
+          Loading your KainTrack profile...
+        </p>
+      </div>
+    );
+  }
+
+  if (!session || isPasswordRecovery) {
+    return <AuthScreen />;
+  }
+
+  if (profile && !profile.onboarding_completed) {
+    return <OnboardingWizard />;
+  }
+
+  return <KainTrackWorkspace />;
 }

@@ -1,5 +1,32 @@
 export type MealType = "breakfast" | "lunch" | "dinner" | "snacks";
 
+export type BiologicalSex = "male" | "female";
+export type ActivityLevel =
+  | "sedentary"
+  | "light"
+  | "moderate"
+  | "active"
+  | "very_active";
+export type FitnessGoal = "lose_weight" | "maintain" | "build_muscle";
+
+export interface UserProfile {
+  user_id: string;
+  full_name: string;
+  avatar_url: string | null;
+  sex: BiologicalSex | null;
+  age: number | null;
+  height_cm: number | null;
+  current_weight_kg: number | null;
+  activity_level: ActivityLevel | null;
+  goal: FitnessGoal | null;
+  daily_calorie_goal: number;
+  protein_goal_g: number;
+  carbs_goal_g: number;
+  fat_goal_g: number;
+  water_goal_ml: number;
+  onboarding_completed: boolean;
+}
+
 export interface DailyTargets {
   calories: number;
   protein_g: number;
