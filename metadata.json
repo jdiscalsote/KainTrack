@@ -1,0 +1,6 @@
+{
+  "name": "KainTrack",
+  "description": "Mobile-first AI calorie and macro tracker with Filipino dish recognition, natural language meal logging, and smart nutrition label comparison.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
