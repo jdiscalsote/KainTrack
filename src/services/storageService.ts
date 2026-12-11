@@ -1,10 +1,17 @@
+import {
+  KAIN_KITCHEN_RECIPES,
+  KAIN_RECIPE_IMAGES,
+} from "../data/pinoyRecipes";
 import { isSupabaseConfigured, supabase } from "../lib/supabase";
 import type {
+  DailyActivity,
   DailyLog,
   DailyTargets,
   FoodEntry,
   MealType,
   NewFoodEntry,
+  Recipe,
+  RecipeIngredient,
   WeightEntry,
 } from "../types/nutrition";
 
@@ -14,6 +21,7 @@ export interface SyncState {
   status: SyncStatus;
   pendingCount: number;
   lastError: string | null;
+  lastSyncedAt: string | null;
 }
 
 /**
@@ -27,6 +35,7 @@ export interface IStorageService {
   subscribeData(listener: () => void): () => void;
   syncPendingMutations(): Promise<void>;
   refreshCloudData(dateKeys: string[]): Promise<void>;
+  syncRecipes(): Promise<void>;
   getTargets(): Promise<DailyTargets>;
   saveTargets(targets: DailyTargets): Promise<DailyTargets>;
   getDailyLog(dateKey: string): Promise<DailyLog>;
@@ -37,6 +46,15 @@ export interface IStorageService {
   logWeight(dateKey: string, weightKg: number): Promise<DailyLog>;
   getRecentWeightEntries(limit?: number): Promise<WeightEntry[]>;
   getDateRangeCalorieTotals(dateKeys: string[]): Promise<Record<string, number>>;
+  getDateRangeLogs(dateKeys: string[]): Promise<DailyLog[]>;
+  getActivity(dateKey: string): Promise<DailyActivity>;
+  saveActivity(activity: DailyActivity): Promise<DailyActivity>;
+  getKainRecipes(): Promise<Recipe[]>;
+  getCustomRecipes(): Promise<Recipe[]>;
+  saveCustomRecipe(recipe: Recipe): Promise<Recipe>;
+  deleteCustomRecipe(recipeId: string): Promise<void>;
+  getFavoriteFoodIds(): Promise<string[]>;
+  toggleFavoriteFoodId(foodKey: string): Promise<string[]>;
   clearDay(dateKey: string): Promise<DailyLog>;
 }
 
@@ -107,6 +125,62 @@ type PendingOp =
         water_goal_ml?: number;
         current_weight_kg?: number;
       };
+    }
+  | {
+      id: string;
+      kind: "upsert_recipe";
+      row: {
+        id: string;
+        user_id: string;
+        name: string;
+        description: string;
+        image_url: string | null;
+        servings: number;
+        prep_minutes: number;
+        meal_type: MealType;
+        ingredients: RecipeIngredient[];
+        instructions: string[];
+        created_at: string;
+      };
+    }
+  | {
+      id: string;
+      kind: "delete_recipe";
+      recipeId: string;
+      userId: string;
+    }
+  | {
+      id: string;
+      kind: "upsert_activity";
+      row: {
+        user_id: string;
+        logged_date: string;
+        move_kcal: number;
+        move_goal_kcal: number;
+        exercise_min: number;
+        exercise_goal_min: number;
+        steps: number;
+        steps_goal: number;
+      };
+    }
+  | {
+      id: string;
+      kind: "upsert_weight";
+      userId: string;
+      loggedDate: string;
+      weightKg: number;
+    }
+  | {
+      id: string;
+      kind: "add_favorite";
+      userId: string;
+      foodKey: string;
+    }
+  | {
+      id: string;
+      kind: "remove_favorite";
+      userId: string;
+      foodKey: string;
     };
 
 interface ProfileRow {
@@ -141,7 +215,66 @@ interface WaterLogRow {
   amount_ml: number;
 }
 
-function generateUuid(): string {
+interface CustomRecipeRow {
+  id: string;
+  user_id: string;
+  name: string;
+  description: string;
+  image_url: string | null;
+  servings: number;
+  prep_minutes: number;
+  meal_type: MealType;
+  ingredients: RecipeIngredient[];
+  instructions: string[];
+  created_at: string;
+}
+
+interface ActivityLogRow {
+  user_id: string;
+  logged_date: string;
+  move_kcal: number;
+  move_goal_kcal: number;
+  exercise_min: number;
+  exercise_goal_min: number;
+  steps: number;
+  steps_goal: number;
+}
+
+interface WeightLogRow {
+  user_id: string;
+  logged_date: string;
+  weight_kg: number;
+  updated_at: string;
+}
+
+interface FavoriteFoodRow {
+  user_id: string;
+  food_key: string;
+}
+
+interface KainRecipeRow {
+  slug: string;
+  name: string;
+  description: string;
+  image_url: string | null;
+  servings: number;
+  prep_minutes: number;
+  meal_type: MealType;
+  ingredients: RecipeIngredient[];
+  instructions: string[];
+  created_at: string;
+}
+
+const DEFAULT_FAVORITE_FOOD_IDS = [
+  "cat-rice-white",
+  "cat-adobo-chicken",
+  "cat-bangus-fried",
+];
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function generateUuid(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
@@ -150,6 +283,63 @@ function generateUuid(): string {
     const v = c === "x" ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
+}
+
+function isMissingTableError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("schema cache") ||
+    lower.includes("does not exist") ||
+    lower.includes("could not find the table")
+  );
+}
+
+function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string } | null {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+  if (!match) return null;
+  const mimeType = match[1];
+  const base64 = match[2];
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const ext = mimeType.includes("png")
+    ? "png"
+    : mimeType.includes("webp")
+      ? "webp"
+      : "jpg";
+  return { blob: new Blob([bytes], { type: mimeType }), ext };
+}
+
+async function uploadRecipeImageToStorage(
+  userId: string,
+  recipeId: string,
+  imageUrl: string | null
+): Promise<string | null> {
+  if (!imageUrl || !imageUrl.startsWith("data:image/") || !supabase) {
+    return imageUrl;
+  }
+  const decoded = dataUrlToBlob(imageUrl);
+  if (!decoded) return imageUrl;
+
+  const objectPath = `${userId}/${recipeId}.${decoded.ext}`;
+  const { error } = await supabase.storage
+    .from("recipe-images")
+    .upload(objectPath, decoded.blob, {
+      upsert: true,
+      contentType: decoded.blob.type,
+    });
+
+  if (error) {
+    // Gracefully keep compressed data URL if storage bucket isn't created yet
+    return imageUrl;
+  }
+
+  const { data } = supabase.storage
+    .from("recipe-images")
+    .getPublicUrl(objectPath);
+  return data.publicUrl ? `${data.publicUrl}?v=${Date.now()}` : imageUrl;
 }
 
 function safeReadJson<T>(key: string, fallback: T): T {
@@ -178,8 +368,10 @@ class SupabaseStorageService implements IStorageService {
     status: "local",
     pendingCount: 0,
     lastError: null,
+    lastSyncedAt: null,
   };
   private isFlushing = false;
+  private isRefreshing = false;
 
   constructor() {
     if (typeof window !== "undefined") {
@@ -204,6 +396,10 @@ class SupabaseStorageService implements IStorageService {
       TARGETS: `kaintrack:v2:${scope}:targets`,
       LOGS: `kaintrack:v2:${scope}:daily_logs`,
       WEIGHTS: `kaintrack:v2:${scope}:weights`,
+      ACTIVITY: `kaintrack:v2:${scope}:activity`,
+      RECIPES: `kaintrack:v2:${scope}:custom_recipes`,
+      KAIN_RECIPES: "kaintrack:v2:kain_recipes",
+      FAVORITES: `kaintrack:v2:${scope}:favorite_foods`,
       QUEUE: `kaintrack:v2:${scope}:pending_ops`,
     };
   }
@@ -237,6 +433,7 @@ class SupabaseStorageService implements IStorageService {
         status: "local",
         pendingCount: 0,
         lastError: null,
+        lastSyncedAt: null,
       });
       return;
     }
@@ -364,6 +561,92 @@ class SupabaseStorageService implements IStorageService {
         { onConflict: "user_id" }
       );
       if (error) throw new Error(error.message);
+      return;
+    }
+
+    if (op.kind === "upsert_recipe") {
+      const resolvedImageUrl = await uploadRecipeImageToStorage(
+        op.row.user_id,
+        op.row.id,
+        op.row.image_url
+      );
+      const { error } = await supabase
+        .from("custom_recipes")
+        .upsert(
+          { ...op.row, image_url: resolvedImageUrl },
+          { onConflict: "id" }
+        );
+      if (error) throw new Error(error.message);
+
+      if (resolvedImageUrl && resolvedImageUrl !== op.row.image_url) {
+        const cached = safeReadJson<Recipe[]>(this.keys().RECIPES, []);
+        const updatedCache = cached.map((item) =>
+          item.id === op.row.id ? { ...item, imageUrl: resolvedImageUrl } : item
+        );
+        safeWriteJson(this.keys().RECIPES, updatedCache);
+        this.notifyDataChanged();
+      }
+      return;
+    }
+
+    if (op.kind === "delete_recipe") {
+      const { error } = await supabase
+        .from("custom_recipes")
+        .delete()
+        .eq("id", op.recipeId)
+        .eq("user_id", op.userId);
+      if (error) throw new Error(error.message);
+      await supabase.storage
+        .from("recipe-images")
+        .remove([
+          `${op.userId}/${op.recipeId}.jpg`,
+          `${op.userId}/${op.recipeId}.png`,
+          `${op.userId}/${op.recipeId}.webp`,
+        ])
+        .catch(() => undefined);
+      return;
+    }
+
+    if (op.kind === "upsert_activity") {
+      const { error } = await supabase
+        .from("activity_logs")
+        .upsert(op.row, { onConflict: "user_id,logged_date" });
+      if (error) throw new Error(error.message);
+      return;
+    }
+
+    if (op.kind === "upsert_weight") {
+      const { error } = await supabase.from("weight_logs").upsert(
+        {
+          user_id: op.userId,
+          logged_date: op.loggedDate,
+          weight_kg: op.weightKg,
+        },
+        { onConflict: "user_id,logged_date" }
+      );
+      if (error) throw new Error(error.message);
+      return;
+    }
+
+    if (op.kind === "add_favorite") {
+      const { error } = await supabase.from("favorite_foods").upsert(
+        {
+          user_id: op.userId,
+          food_key: op.foodKey,
+        },
+        { onConflict: "user_id,food_key" }
+      );
+      if (error) throw new Error(error.message);
+      return;
+    }
+
+    if (op.kind === "remove_favorite") {
+      const { error } = await supabase
+        .from("favorite_foods")
+        .delete()
+        .eq("user_id", op.userId)
+        .eq("food_key", op.foodKey);
+      if (error) throw new Error(error.message);
     }
   }
 
@@ -395,6 +678,7 @@ class SupabaseStorageService implements IStorageService {
         status: "synced",
         pendingCount: 0,
         lastError: null,
+        lastSyncedAt: new Date().toISOString(),
       });
     } catch (err) {
       const message =
@@ -409,23 +693,41 @@ class SupabaseStorageService implements IStorageService {
   }
 
   async refreshCloudData(dateKeys: string[]): Promise<void> {
-    if (!this.isCloudReady() || !supabase || !this.userId || !this.isOnline()) {
+    if (!this.isCloudReady() || !supabase || !this.userId) {
       return;
     }
-
-    // Flush any optimistic local writes first so cloud state never clobbers pending edits
-    await this.syncPendingMutations();
-    if (this.readQueue().length > 0) {
+    if (!this.isOnline()) {
+      this.updateSyncState({
+        status: "offline",
+        pendingCount: this.readQueue().length,
+      });
       return;
     }
+    if (this.isRefreshing) return;
 
-    this.updateSyncState({ status: "syncing", lastError: null });
+    this.isRefreshing = true;
     try {
+      // Flush any optimistic local writes first so cloud state never clobbers pending edits
+      await this.syncPendingMutations();
+      if (this.readQueue().length > 0) {
+        return;
+      }
+
+      this.updateSyncState({ status: "syncing", lastError: null });
       const sortedDates = [...dateKeys].sort();
       const minDate = sortedDates[0];
       const maxDate = sortedDates[sortedDates.length - 1];
 
-      const [profileRes, foodRes, waterRes] = await Promise.all([
+      const [
+        profileRes,
+        foodRes,
+        waterRes,
+        recipesRes,
+        activityRes,
+        weightRes,
+        favoritesRes,
+        kainRes,
+      ] = await Promise.all([
         supabase
           .from("profiles")
           .select(
@@ -448,6 +750,37 @@ class SupabaseStorageService implements IStorageService {
           .eq("user_id", this.userId)
           .gte("logged_date", minDate)
           .lte("logged_date", maxDate),
+        supabase
+          .from("custom_recipes")
+          .select(
+            "id, user_id, name, description, image_url, servings, prep_minutes, meal_type, ingredients, instructions, created_at"
+          )
+          .eq("user_id", this.userId)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("activity_logs")
+          .select(
+            "user_id, logged_date, move_kcal, move_goal_kcal, exercise_min, exercise_goal_min, steps, steps_goal"
+          )
+          .eq("user_id", this.userId)
+          .gte("logged_date", minDate)
+          .lte("logged_date", maxDate),
+        supabase
+          .from("weight_logs")
+          .select("user_id, logged_date, weight_kg, updated_at")
+          .eq("user_id", this.userId)
+          .order("logged_date", { ascending: false })
+          .limit(30),
+        supabase
+          .from("favorite_foods")
+          .select("user_id, food_key")
+          .eq("user_id", this.userId),
+        supabase
+          .from("kain_recipes")
+          .select(
+            "slug, name, description, image_url, servings, prep_minutes, meal_type, ingredients, instructions, created_at"
+          )
+          .order("created_at", { ascending: true }),
       ]);
 
       if (profileRes.error) throw new Error(profileRes.error.message);
@@ -464,19 +797,56 @@ class SupabaseStorageService implements IStorageService {
           water_ml: p.water_goal_ml ?? DEFAULT_TARGETS.water_ml,
         };
         safeWriteJson(this.keys().TARGETS, targets);
+      }
 
-        if (p.current_weight_kg !== null && p.current_weight_kg !== undefined) {
-          const weights = this.readAllWeights();
-          const todayKey = sortedDates[sortedDates.length - 2] ?? sortedDates[0];
-          if (todayKey && Object.keys(weights).length === 0) {
-            weights[todayKey] = {
-              dateKey: todayKey,
-              weightKg: Number(p.current_weight_kg),
-              updatedAt: new Date().toISOString(),
-            };
-            this.writeAllWeights(weights);
+      // Sync daily weight history from weight_logs and auto-migrate local-only entries
+      let schemaMigrationWarning: string | null = null;
+      const weightByDate = new Map<string, number>();
+      if (weightRes.error) {
+        if (isMissingTableError(weightRes.error.message)) {
+          schemaMigrationWarning =
+            "Run updated supabase_schema.sql in Supabase SQL Editor to sync recipes, weights & activity.";
+        } else {
+          throw new Error(weightRes.error.message);
+        }
+      } else {
+        const weights = this.readAllWeights();
+        const cloudWeightDates = new Set<string>();
+        for (const row of (weightRes.data ?? []) as WeightLogRow[]) {
+          const wKg = Number(row.weight_kg);
+          cloudWeightDates.add(row.logged_date);
+          weightByDate.set(row.logged_date, wKg);
+          weights[row.logged_date] = {
+            dateKey: row.logged_date,
+            weightKg: wKg,
+            updatedAt: row.updated_at,
+          };
+        }
+
+        const weightsToMigrate: Array<{
+          user_id: string;
+          logged_date: string;
+          weight_kg: number;
+        }> = [];
+        for (const [dateKey, entry] of Object.entries(weights)) {
+          if (!cloudWeightDates.has(dateKey) && entry.weightKg > 0) {
+            weightByDate.set(dateKey, entry.weightKg);
+            weightsToMigrate.push({
+              user_id: this.userId,
+              logged_date: dateKey,
+              weight_kg: entry.weightKg,
+            });
           }
         }
+        if (weightsToMigrate.length > 0) {
+          const { error: migrateWeightErr } = await supabase
+            .from("weight_logs")
+            .upsert(weightsToMigrate, { onConflict: "user_id,logged_date" });
+          if (migrateWeightErr && !isMissingTableError(migrateWeightErr.message)) {
+            throw new Error(migrateWeightErr.message);
+          }
+        }
+        this.writeAllWeights(weights);
       }
 
       const logs = this.readAllLogs();
@@ -510,6 +880,7 @@ class SupabaseStorageService implements IStorageService {
           entries: foodsByDate.get(key) ?? [],
           waterMl: waterByDate.get(key) ?? 0,
           weightKg:
+            weightByDate.get(key) ??
             existing?.weightKg ??
             (profileRes.data?.current_weight_kg !== null &&
             profileRes.data?.current_weight_kg !== undefined &&
@@ -518,12 +889,237 @@ class SupabaseStorageService implements IStorageService {
               : null),
         };
       }
-
       this.writeAllLogs(logs);
+
+      // Sync custom recipes & auto-migrate existing local recipes without overwriting
+      if (recipesRes.error) {
+        if (isMissingTableError(recipesRes.error.message)) {
+          schemaMigrationWarning =
+            "Run updated supabase_schema.sql in Supabase SQL Editor to sync recipes, weights & activity.";
+        } else {
+          throw new Error(recipesRes.error.message);
+        }
+      } else {
+        const cloudRecipes: Recipe[] = (
+          (recipesRes.data ?? []) as CustomRecipeRow[]
+        ).map((row) => ({
+          id: row.id,
+          name: row.name,
+          description: row.description ?? "",
+          imageUrl: row.image_url,
+          servings: Number(row.servings) || 1,
+          prepMinutes: Number(row.prep_minutes) || 20,
+          mealType: row.meal_type,
+          ingredients: Array.isArray(row.ingredients) ? row.ingredients : [],
+          instructions: Array.isArray(row.instructions) ? row.instructions : [],
+          source: "custom",
+          createdAt: row.created_at,
+        }));
+
+        const cloudIds = new Set(cloudRecipes.map((r) => r.id));
+        const cloudSigs = new Set(
+          cloudRecipes.map(
+            (r) => `${r.name.trim().toLowerCase()}|${r.createdAt}`
+          )
+        );
+
+        const scopedLocal = safeReadJson<Recipe[]>(this.keys().RECIPES, []);
+        const guestKey = "kaintrack:v2:local:custom_recipes";
+        const guestLocal = safeReadJson<Recipe[]>(guestKey, []);
+
+        const seenLocalIds = new Set<string>();
+        const recipesToMigrate: Recipe[] = [];
+
+        for (const raw of [...scopedLocal, ...guestLocal]) {
+          if (!raw || !raw.name) continue;
+          const validId = UUID_REGEX.test(raw.id) ? raw.id : generateUuid();
+          const createdAt = raw.createdAt || new Date().toISOString();
+          const sig = `${raw.name.trim().toLowerCase()}|${createdAt}`;
+          if (
+            cloudIds.has(raw.id) ||
+            cloudIds.has(validId) ||
+            cloudSigs.has(sig) ||
+            seenLocalIds.has(validId) ||
+            seenLocalIds.has(sig)
+          ) {
+            continue;
+          }
+          seenLocalIds.add(validId);
+          seenLocalIds.add(sig);
+          recipesToMigrate.push({
+            ...raw,
+            id: validId,
+            source: "custom",
+            createdAt,
+          });
+        }
+
+        if (recipesToMigrate.length > 0) {
+          const userId = this.userId;
+          const preparedMigrations = await Promise.all(
+            recipesToMigrate.map(async (r) => ({
+              ...r,
+              imageUrl: await uploadRecipeImageToStorage(
+                userId,
+                r.id,
+                r.imageUrl ?? null
+              ),
+            }))
+          );
+          const { error: migrateErr } = await supabase
+            .from("custom_recipes")
+            .upsert(
+              preparedMigrations.map((r) => ({
+                id: r.id,
+                user_id: userId,
+                name: r.name,
+                description: r.description ?? "",
+                image_url: r.imageUrl ?? null,
+                servings: Number(r.servings) || 1,
+                prep_minutes: Number(r.prepMinutes) || 20,
+                meal_type: r.mealType,
+                ingredients: Array.isArray(r.ingredients) ? r.ingredients : [],
+                instructions: Array.isArray(r.instructions)
+                  ? r.instructions
+                  : [],
+                created_at: r.createdAt,
+              })),
+              { onConflict: "id" }
+            );
+          if (migrateErr) {
+            if (isMissingTableError(migrateErr.message)) {
+              schemaMigrationWarning =
+                "Run updated supabase_schema.sql in Supabase SQL Editor to sync recipes, weights & activity.";
+            } else {
+              throw new Error(migrateErr.message);
+            }
+          } else {
+            for (let i = 0; i < recipesToMigrate.length; i += 1) {
+              recipesToMigrate[i] = preparedMigrations[i];
+            }
+            if (guestLocal.length > 0) {
+              try {
+                window.localStorage.removeItem(guestKey);
+              } catch {
+                // ignore storage errors
+              }
+            }
+          }
+        }
+
+        safeWriteJson(this.keys().RECIPES, [
+          ...recipesToMigrate,
+          ...cloudRecipes,
+        ]);
+      }
+
+      // Sync daily activity logs & auto-migrate local-only non-zero activity logs
+      if (activityRes.error) {
+        if (isMissingTableError(activityRes.error.message)) {
+          schemaMigrationWarning =
+            "Run updated supabase_schema.sql in Supabase SQL Editor to sync recipes, weights & activity.";
+        } else {
+          throw new Error(activityRes.error.message);
+        }
+      } else {
+        const activityMap = safeReadJson<Record<string, DailyActivity>>(
+          this.keys().ACTIVITY,
+          {}
+        );
+        const cloudActivityDates = new Set<string>();
+        for (const row of (activityRes.data ?? []) as ActivityLogRow[]) {
+          cloudActivityDates.add(row.logged_date);
+          activityMap[row.logged_date] = {
+            dateKey: row.logged_date,
+            moveKcal: Number(row.move_kcal),
+            moveGoalKcal: Number(row.move_goal_kcal),
+            exerciseMin: Number(row.exercise_min),
+            exerciseGoalMin: Number(row.exercise_goal_min),
+            steps: Number(row.steps),
+            stepsGoal: Number(row.steps_goal),
+          };
+        }
+
+        const activitiesToMigrate = Object.values(activityMap).filter(
+          (a) =>
+            !cloudActivityDates.has(a.dateKey) &&
+            (a.moveKcal > 0 || a.exerciseMin > 0 || a.steps > 0)
+        );
+        if (activitiesToMigrate.length > 0) {
+          const userId = this.userId;
+          const { error: migrateActErr } = await supabase
+            .from("activity_logs")
+            .upsert(
+              activitiesToMigrate.map((a) => ({
+                user_id: userId,
+                logged_date: a.dateKey,
+                move_kcal: a.moveKcal,
+                move_goal_kcal: a.moveGoalKcal,
+                exercise_min: a.exerciseMin,
+                exercise_goal_min: a.exerciseGoalMin,
+                steps: a.steps,
+                steps_goal: a.stepsGoal,
+              })),
+              { onConflict: "user_id,logged_date" }
+            );
+          if (migrateActErr && !isMissingTableError(migrateActErr.message)) {
+            throw new Error(migrateActErr.message);
+          }
+        }
+        safeWriteJson(this.keys().ACTIVITY, activityMap);
+      }
+
+      // Sync favorite catalog foods
+      if (favoritesRes.error) {
+        if (isMissingTableError(favoritesRes.error.message)) {
+          schemaMigrationWarning =
+            "Run updated supabase_schema.sql in Supabase SQL Editor to sync recipes, weights & activity.";
+        } else {
+          throw new Error(favoritesRes.error.message);
+        }
+      } else if (favoritesRes.data) {
+        const favKeys = (favoritesRes.data as FavoriteFoodRow[]).map(
+          (row) => row.food_key
+        );
+        safeWriteJson(this.keys().FAVORITES, favKeys);
+      }
+
+      // Sync shared Kain Kitchen Filipino recipes catalog
+      if (kainRes.error) {
+        if (isMissingTableError(kainRes.error.message)) {
+          schemaMigrationWarning =
+            "Run updated supabase_schema.sql in Supabase SQL Editor to sync Kain Kitchen & custom recipes.";
+        } else {
+          throw new Error(kainRes.error.message);
+        }
+      } else if (kainRes.data && kainRes.data.length > 0) {
+        const mappedKain: Recipe[] = (kainRes.data as KainRecipeRow[]).map(
+          (row) => ({
+            id: row.slug,
+            name: row.name,
+            description: row.description ?? "",
+            imageUrl: row.image_url || KAIN_RECIPE_IMAGES[row.slug] || null,
+            servings: Number(row.servings) || 1,
+            prepMinutes: Number(row.prep_minutes) || 20,
+            mealType: row.meal_type,
+            ingredients: Array.isArray(row.ingredients) ? row.ingredients : [],
+            instructions: Array.isArray(row.instructions)
+              ? row.instructions
+              : [],
+            source: "kain_kitchen",
+            createdAt: row.created_at,
+          })
+        );
+        safeWriteJson(this.keys().KAIN_RECIPES, mappedKain);
+      }
+
       this.updateSyncState({
-        status: "synced",
-        pendingCount: 0,
-        lastError: null,
+        status: schemaMigrationWarning ? "error" : "synced",
+        pendingCount: this.readQueue().length,
+        lastError: schemaMigrationWarning,
+        lastSyncedAt: schemaMigrationWarning
+          ? this.syncState.lastSyncedAt
+          : new Date().toISOString(),
       });
       this.notifyDataChanged();
     } catch (err) {
@@ -533,6 +1129,218 @@ class SupabaseStorageService implements IStorageService {
         status: this.isOnline() ? "error" : "offline",
         lastError: message,
       });
+    } finally {
+      this.isRefreshing = false;
+    }
+  }
+
+  async syncRecipes(): Promise<void> {
+    if (!this.isCloudReady() || !supabase || !this.userId) {
+      return;
+    }
+    if (!this.isOnline()) {
+      this.updateSyncState({
+        status: "offline",
+        pendingCount: this.readQueue().length,
+      });
+      return;
+    }
+    if (this.isRefreshing) return;
+
+    this.isRefreshing = true;
+    try {
+      await this.syncPendingMutations();
+      if (this.readQueue().length > 0) {
+        return;
+      }
+
+      this.updateSyncState({ status: "syncing", lastError: null });
+
+      const [recipesRes, kainRes] = await Promise.all([
+        supabase
+          .from("custom_recipes")
+          .select(
+            "id, user_id, name, description, image_url, servings, prep_minutes, meal_type, ingredients, instructions, created_at"
+          )
+          .eq("user_id", this.userId)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("kain_recipes")
+          .select(
+            "slug, name, description, image_url, servings, prep_minutes, meal_type, ingredients, instructions, created_at"
+          )
+          .order("created_at", { ascending: true }),
+      ]);
+
+      let schemaMigrationWarning: string | null = null;
+
+      if (recipesRes.error) {
+        if (isMissingTableError(recipesRes.error.message)) {
+          schemaMigrationWarning =
+            "Run updated supabase_schema.sql in Supabase SQL Editor to sync custom recipes.";
+        } else {
+          throw new Error(recipesRes.error.message);
+        }
+      } else {
+        const cloudRecipes: Recipe[] = (
+          (recipesRes.data ?? []) as CustomRecipeRow[]
+        ).map((row) => ({
+          id: row.id,
+          name: row.name,
+          description: row.description ?? "",
+          imageUrl: row.image_url,
+          servings: Number(row.servings) || 1,
+          prepMinutes: Number(row.prep_minutes) || 20,
+          mealType: row.meal_type,
+          ingredients: Array.isArray(row.ingredients) ? row.ingredients : [],
+          instructions: Array.isArray(row.instructions) ? row.instructions : [],
+          source: "custom",
+          createdAt: row.created_at,
+        }));
+
+        const cloudIds = new Set(cloudRecipes.map((r) => r.id));
+        const cloudSigs = new Set(
+          cloudRecipes.map(
+            (r) => `${r.name.trim().toLowerCase()}|${r.createdAt}`
+          )
+        );
+
+        const scopedLocal = safeReadJson<Recipe[]>(this.keys().RECIPES, []);
+        const guestKey = "kaintrack:v2:local:custom_recipes";
+        const guestLocal = safeReadJson<Recipe[]>(guestKey, []);
+
+        const seenLocalIds = new Set<string>();
+        const recipesToMigrate: Recipe[] = [];
+
+        for (const raw of [...scopedLocal, ...guestLocal]) {
+          if (!raw || !raw.name) continue;
+          const validId = UUID_REGEX.test(raw.id) ? raw.id : generateUuid();
+          const createdAt = raw.createdAt || new Date().toISOString();
+          const sig = `${raw.name.trim().toLowerCase()}|${createdAt}`;
+          if (
+            cloudIds.has(raw.id) ||
+            cloudIds.has(validId) ||
+            cloudSigs.has(sig) ||
+            seenLocalIds.has(validId) ||
+            seenLocalIds.has(sig)
+          ) {
+            continue;
+          }
+          seenLocalIds.add(validId);
+          seenLocalIds.add(sig);
+          recipesToMigrate.push({
+            ...raw,
+            id: validId,
+            source: "custom",
+            createdAt,
+          });
+        }
+
+        if (recipesToMigrate.length > 0) {
+          const userId = this.userId;
+          const preparedMigrations = await Promise.all(
+            recipesToMigrate.map(async (r) => ({
+              ...r,
+              imageUrl: await uploadRecipeImageToStorage(
+                userId,
+                r.id,
+                r.imageUrl ?? null
+              ),
+            }))
+          );
+          const { error: migrateErr } = await supabase
+            .from("custom_recipes")
+            .upsert(
+              preparedMigrations.map((r) => ({
+                id: r.id,
+                user_id: userId,
+                name: r.name,
+                description: r.description ?? "",
+                image_url: r.imageUrl ?? null,
+                servings: Number(r.servings) || 1,
+                prep_minutes: Number(r.prepMinutes) || 20,
+                meal_type: r.mealType,
+                ingredients: Array.isArray(r.ingredients) ? r.ingredients : [],
+                instructions: Array.isArray(r.instructions)
+                  ? r.instructions
+                  : [],
+                created_at: r.createdAt,
+              })),
+              { onConflict: "id" }
+            );
+          if (migrateErr) {
+            if (isMissingTableError(migrateErr.message)) {
+              schemaMigrationWarning =
+                "Run updated supabase_schema.sql in Supabase SQL Editor to sync custom recipes.";
+            } else {
+              throw new Error(migrateErr.message);
+            }
+          } else {
+            for (let i = 0; i < recipesToMigrate.length; i += 1) {
+              recipesToMigrate[i] = preparedMigrations[i];
+            }
+            if (guestLocal.length > 0) {
+              try {
+                window.localStorage.removeItem(guestKey);
+              } catch {
+                // ignore storage errors
+              }
+            }
+          }
+        }
+
+        safeWriteJson(this.keys().RECIPES, [
+          ...recipesToMigrate,
+          ...cloudRecipes,
+        ]);
+      }
+
+      if (kainRes.error) {
+        if (isMissingTableError(kainRes.error.message)) {
+          schemaMigrationWarning =
+            "Run updated supabase_schema.sql in Supabase SQL Editor to sync Kain Kitchen & custom recipes.";
+        } else {
+          throw new Error(kainRes.error.message);
+        }
+      } else if (kainRes.data && kainRes.data.length > 0) {
+        const mappedKain: Recipe[] = (kainRes.data as KainRecipeRow[]).map(
+          (row) => ({
+            id: row.slug,
+            name: row.name,
+            description: row.description ?? "",
+            imageUrl: row.image_url || KAIN_RECIPE_IMAGES[row.slug] || null,
+            servings: Number(row.servings) || 1,
+            prepMinutes: Number(row.prep_minutes) || 20,
+            mealType: row.meal_type,
+            ingredients: Array.isArray(row.ingredients) ? row.ingredients : [],
+            instructions: Array.isArray(row.instructions)
+              ? row.instructions
+              : [],
+            source: "kain_kitchen",
+            createdAt: row.created_at,
+          })
+        );
+        safeWriteJson(this.keys().KAIN_RECIPES, mappedKain);
+      }
+
+      this.updateSyncState({
+        status: schemaMigrationWarning ? "error" : "synced",
+        pendingCount: this.readQueue().length,
+        lastError: schemaMigrationWarning,
+        lastSyncedAt: schemaMigrationWarning
+          ? this.syncState.lastSyncedAt
+          : new Date().toISOString(),
+      });
+      this.notifyDataChanged();
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Could not sync diet recipes.";
+      this.updateSyncState({
+        status: this.isOnline() ? "error" : "offline",
+        lastError: message,
+      });
+    } finally {
+      this.isRefreshing = false;
     }
   }
 
@@ -766,6 +1574,13 @@ class SupabaseStorageService implements IStorageService {
     if (this.isCloudReady() && this.userId) {
       this.enqueueOp({
         id: generateUuid(),
+        kind: "upsert_weight",
+        userId: this.userId,
+        loggedDate: dateKey,
+        weightKg: rounded,
+      });
+      this.enqueueOp({
+        id: generateUuid(),
         kind: "upsert_profile",
         userId: this.userId,
         patch: {
@@ -796,6 +1611,189 @@ class SupabaseStorageService implements IStorageService {
         : 0;
     }
     return result;
+  }
+
+  async getDateRangeLogs(dateKeys: string[]): Promise<DailyLog[]> {
+    const logs = this.readAllLogs();
+    return dateKeys.map(
+      (key) =>
+        logs[key] ?? {
+          dateKey: key,
+          entries: [],
+          waterMl: 0,
+          weightKg: null,
+        }
+    );
+  }
+
+  async getActivity(dateKey: string): Promise<DailyActivity> {
+    const all = safeReadJson<Record<string, DailyActivity>>(
+      this.keys().ACTIVITY,
+      {}
+    );
+    const existing = all[dateKey];
+    if (existing) return existing;
+
+    // Carry forward custom activity goals from most recent entry if available
+    const recent = Object.values(all).sort((a, b) =>
+      b.dateKey.localeCompare(a.dateKey)
+    )[0];
+
+    return {
+      dateKey,
+      moveKcal: 0,
+      moveGoalKcal: recent?.moveGoalKcal ?? 500,
+      exerciseMin: 0,
+      exerciseGoalMin: recent?.exerciseGoalMin ?? 30,
+      steps: 0,
+      stepsGoal: recent?.stepsGoal ?? 8000,
+    };
+  }
+
+  async saveActivity(activity: DailyActivity): Promise<DailyActivity> {
+    const sanitized: DailyActivity = {
+      dateKey: activity.dateKey,
+      moveKcal: Math.max(0, Math.round(activity.moveKcal)),
+      moveGoalKcal: Math.max(100, Math.round(activity.moveGoalKcal)),
+      exerciseMin: Math.max(0, Math.round(activity.exerciseMin)),
+      exerciseGoalMin: Math.max(5, Math.round(activity.exerciseGoalMin)),
+      steps: Math.max(0, Math.round(activity.steps)),
+      stepsGoal: Math.max(1000, Math.round(activity.stepsGoal)),
+    };
+    const all = safeReadJson<Record<string, DailyActivity>>(
+      this.keys().ACTIVITY,
+      {}
+    );
+    all[sanitized.dateKey] = sanitized;
+    safeWriteJson(this.keys().ACTIVITY, all);
+
+    if (this.isCloudReady() && this.userId) {
+      this.enqueueOp({
+        id: generateUuid(),
+        kind: "upsert_activity",
+        row: {
+          user_id: this.userId,
+          logged_date: sanitized.dateKey,
+          move_kcal: sanitized.moveKcal,
+          move_goal_kcal: sanitized.moveGoalKcal,
+          exercise_min: sanitized.exerciseMin,
+          exercise_goal_min: sanitized.exerciseGoalMin,
+          steps: sanitized.steps,
+          steps_goal: sanitized.stepsGoal,
+        },
+      });
+    }
+
+    return sanitized;
+  }
+
+  async getKainRecipes(): Promise<Recipe[]> {
+    const cached = safeReadJson<Recipe[]>(this.keys().KAIN_RECIPES, []);
+    if (Array.isArray(cached) && cached.length > 0) {
+      return cached.map((r) => ({
+        ...r,
+        imageUrl: r.imageUrl || KAIN_RECIPE_IMAGES[r.id] || null,
+        source: "kain_kitchen",
+      }));
+    }
+    return KAIN_KITCHEN_RECIPES;
+  }
+
+  async getCustomRecipes(): Promise<Recipe[]> {
+    const saved = safeReadJson<Recipe[]>(this.keys().RECIPES, []);
+    return Array.isArray(saved) ? saved : [];
+  }
+
+  async saveCustomRecipe(recipe: Recipe): Promise<Recipe> {
+    const validId = UUID_REGEX.test(recipe.id) ? recipe.id : generateUuid();
+    const normalized: Recipe = {
+      ...recipe,
+      id: validId,
+      source: "custom",
+      createdAt: recipe.createdAt || new Date().toISOString(),
+    };
+
+    const current = await this.getCustomRecipes();
+    const existsIndex = current.findIndex(
+      (item) => item.id === recipe.id || item.id === normalized.id
+    );
+    const next =
+      existsIndex >= 0
+        ? current.map((item, idx) => (idx === existsIndex ? normalized : item))
+        : [normalized, ...current];
+    safeWriteJson(this.keys().RECIPES, next);
+    this.notifyDataChanged();
+
+    if (this.isCloudReady() && this.userId) {
+      this.enqueueOp({
+        id: generateUuid(),
+        kind: "upsert_recipe",
+        row: {
+          id: normalized.id,
+          user_id: this.userId,
+          name: normalized.name,
+          description: normalized.description,
+          image_url: normalized.imageUrl ?? null,
+          servings: normalized.servings,
+          prep_minutes: normalized.prepMinutes,
+          meal_type: normalized.mealType,
+          ingredients: normalized.ingredients,
+          instructions: normalized.instructions,
+          created_at: normalized.createdAt,
+        },
+      });
+    }
+
+    return normalized;
+  }
+
+  async deleteCustomRecipe(recipeId: string): Promise<void> {
+    const current = await this.getCustomRecipes();
+    const next = current.filter((item) => item.id !== recipeId);
+    safeWriteJson(this.keys().RECIPES, next);
+    this.notifyDataChanged();
+
+    if (this.isCloudReady() && this.userId && UUID_REGEX.test(recipeId)) {
+      this.enqueueOp({
+        id: generateUuid(),
+        kind: "delete_recipe",
+        recipeId,
+        userId: this.userId,
+      });
+    }
+  }
+
+  async getFavoriteFoodIds(): Promise<string[]> {
+    try {
+      const raw = window.localStorage.getItem(this.keys().FAVORITES);
+      if (raw === null) {
+        return DEFAULT_FAVORITE_FOOD_IDS;
+      }
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return DEFAULT_FAVORITE_FOOD_IDS;
+    }
+  }
+
+  async toggleFavoriteFoodId(foodKey: string): Promise<string[]> {
+    const current = await this.getFavoriteFoodIds();
+    const exists = current.includes(foodKey);
+    const next = exists
+      ? current.filter((item) => item !== foodKey)
+      : [foodKey, ...current];
+    safeWriteJson(this.keys().FAVORITES, next);
+
+    if (this.isCloudReady() && this.userId) {
+      this.enqueueOp({
+        id: generateUuid(),
+        kind: exists ? "remove_favorite" : "add_favorite",
+        userId: this.userId,
+        foodKey,
+      });
+    }
+
+    return next;
   }
 
   async clearDay(dateKey: string): Promise<DailyLog> {

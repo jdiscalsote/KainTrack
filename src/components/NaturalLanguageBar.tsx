@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import { ArrowUp, Camera, Loader2 } from "lucide-react";
 
 interface NaturalLanguageBarProps {
@@ -6,6 +6,7 @@ interface NaturalLanguageBarProps {
   onOpenScanner: () => void;
   isParsing: boolean;
   error: string | null;
+  inputRef?: RefObject<HTMLInputElement | null>;
 }
 
 const SAMPLE_MEALS = [
@@ -19,6 +20,7 @@ export function NaturalLanguageBar({
   onOpenScanner,
   isParsing,
   error,
+  inputRef,
 }: NaturalLanguageBarProps) {
   const [text, setText] = useState("");
 
@@ -38,6 +40,7 @@ export function NaturalLanguageBar({
       <form onSubmit={handleSubmit} className="flex items-stretch gap-2">
         <div className="flex-1 relative">
           <input
+            ref={inputRef}
             type="text"
             value={text}
             onChange={(e) => setText(e.target.value)}

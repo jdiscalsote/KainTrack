@@ -1,8 +1,4 @@
-import type {
-  CompareGoal,
-  CompareResult,
-  MealAnalysisResponse,
-} from "../types/nutrition";
+import type { MealAnalysisResponse } from "../types/nutrition";
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const response = await fetch(url, {
@@ -34,12 +30,4 @@ export function parseNaturalMealText(
   text: string
 ): Promise<MealAnalysisResponse> {
   return postJson<MealAnalysisResponse>("/api/parse-text", { text });
-}
-
-export function compareNutritionItems(params: {
-  goal: CompareGoal;
-  itemA: { text?: string; imageBase64?: string; mimeType?: string };
-  itemB: { text?: string; imageBase64?: string; mimeType?: string };
-}): Promise<CompareResult> {
-  return postJson<CompareResult>("/api/compare-items", params);
 }

@@ -218,7 +218,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         .single();
 
       if (error || !data) {
-        throw new Error(error?.message ?? "Failed to update profile.");
+        const msg = error?.message ?? "Failed to update profile.";
+        if (msg.includes("schema cache") || error?.code === "PGRST204") {
+          throw new Error(
+            "Your Supabase 'profiles' table is missing new onboarding columns. Run supabase_schema.sql in your Supabase SQL Editor and click Start Tracking again."
+          );
+        }
+        throw new Error(msg);
       }
 
       const normalized = normalizeProfileRow(

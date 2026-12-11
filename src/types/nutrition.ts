@@ -56,6 +56,16 @@ export interface WeightEntry {
   updatedAt: string;
 }
 
+export interface DailyActivity {
+  dateKey: string;
+  moveKcal: number;
+  moveGoalKcal: number;
+  exerciseMin: number;
+  exerciseGoalMin: number;
+  steps: number;
+  stepsGoal: number;
+}
+
 export interface DailyLog {
   dateKey: string;
   entries: FoodEntry[];
@@ -79,23 +89,49 @@ export interface MealAnalysisResponse {
   items: ParsedFoodItem[];
 }
 
-export type CompareGoal = "high_protein" | "calorie_deficit";
-
-export interface CompareOptionSummary {
+export interface RecipeIngredient {
+  id: string;
   name: string;
-  serving: string;
+  grams: number;
   calories: number;
   protein_g: number;
-  carbs_g: number;
   fat_g: number;
-  proteinPer100Cal: number;
+  carbs_g: number;
+  fiber_g: number;
 }
 
-export interface CompareResult {
-  winner: "A" | "B" | "tie";
-  verdictTitle: string;
-  reasoning: string;
-  tip: string;
-  optionA: CompareOptionSummary;
-  optionB: CompareOptionSummary;
+export interface RecipeNutritionSummary {
+  totalGrams: number;
+  gramsPerServing: number;
+  calories: number;
+  protein_g: number;
+  fat_g: number;
+  carbs_g: number;
+  fiber_g: number;
+}
+
+export interface Recipe {
+  id: string;
+  name: string;
+  description: string;
+  imageUrl?: string | null;
+  servings: number;
+  prepMinutes: number;
+  mealType: MealType;
+  ingredients: RecipeIngredient[];
+  instructions: string[];
+  source: "kain_kitchen" | "custom";
+  createdAt: string;
+}
+
+export interface IngredientPer100g {
+  id: string;
+  name: string;
+  category: string;
+  defaultGrams: number;
+  calories: number;
+  protein_g: number;
+  fat_g: number;
+  carbs_g: number;
+  fiber_g: number;
 }

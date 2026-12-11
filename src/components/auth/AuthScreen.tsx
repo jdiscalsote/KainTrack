@@ -40,6 +40,15 @@ function mapAuthError(raw: string): string {
   ) {
     return "Google Sign-In is not enabled in your Supabase project yet. Enable Google under Authentication > Providers in the Supabase Dashboard, or use Email & Password below.";
   }
+  if (lower.includes("rate limit")) {
+    return "Email sending limit reached on Supabase's built-in mailer. Try Continue with Google, wait a few minutes, or disable 'Confirm email' in Supabase Auth > Providers > Email.";
+  }
+  if (
+    lower.includes("signups are disabled") ||
+    lower.includes("signups not allowed")
+  ) {
+    return "Email signups are turned off in Supabase. Turn ON 'Allow new users to sign up' and 'Enable Email provider' under Authentication > Sign In / Providers (keep 'Confirm email' OFF to skip verification emails).";
+  }
   return raw;
 }
 

@@ -9,6 +9,7 @@ import {
 import type { MealAnalysisResponse } from "../types/nutrition";
 
 interface ScannerModalProps {
+  initialMode?: "food" | "label";
   onAnalyzed: (
     result: MealAnalysisResponse,
     previewUrl: string
@@ -16,7 +17,11 @@ interface ScannerModalProps {
   onClose: () => void;
 }
 
-export function ScannerModal({ onAnalyzed, onClose }: ScannerModalProps) {
+export function ScannerModal({
+  initialMode = "food",
+  onAnalyzed,
+  onClose,
+}: ScannerModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraCaptureInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -39,12 +44,20 @@ export function ScannerModal({ onAnalyzed, onClose }: ScannerModalProps) {
   };
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        stopCamera();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("keydown", onKeyDown);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
     };
-  }, []);
+  }, [onClose]);
 
   const handleStartLiveCamera = async () => {
     setError(null);
@@ -104,10 +117,15 @@ export function ScannerModal({ onAnalyzed, onClose }: ScannerModalProps) {
     setIsAnalyzing(true);
     setError(null);
     try {
+      const effectiveHint =
+        hint.trim() ||
+        (initialMode === "label"
+          ? "Nutrition Facts label — extract serving size, calories, protein, carbs, and fat"
+          : undefined);
       const result = await analyzeFoodImage({
         imageBase64: compressed.base64,
         mimeType: compressed.mimeType,
-        hint: hint.trim() || undefined,
+        hint: effectiveHint,
       });
       onAnalyzed(result, compressed.previewDataUrl);
     } catch (err) {
@@ -123,22 +141,29 @@ export function ScannerModal({ onAnalyzed, onClose }: ScannerModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
-      aria-label="Snap-to-Track AI meal scanner"
+      aria-label="Snap Meal AI scanner"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          stopCamera();
+          onClose();
+        }
+      }}
     >
-      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="w-full max-w-lg bg-white rounded-3xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200/70">
         {/* Header */}
-        <div className="pt-2.5 sm:pt-4 px-5 pb-3 border-b border-slate-100 shrink-0">
-          <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto mb-3 sm:hidden" />
+        <div className="pt-4 px-5 pb-3.5 border-b border-slate-100 shrink-0">
           <div className="flex items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-bold font-display text-slate-900">
-                Snap-to-Track Scanner
+                {initialMode === "label" ? "Scan Label" : "Snap Meal"}
               </h2>
               <p className="text-xs text-slate-500">
-                Scan any meal, Pinoy dish, or Nutrition Facts label
+                {initialMode === "label"
+                  ? "Capture any Nutrition Facts table for instant macro import"
+                  : "Scan any meal, Pinoy dish, or Nutrition Facts label"}
               </p>
             </div>
             <button
@@ -251,11 +276,14 @@ export function ScannerModal({ onAnalyzed, onClose }: ScannerModalProps) {
               </div>
               <div className="space-y-1 max-w-xs mx-auto">
                 <p className="text-sm font-semibold text-slate-900">
-                  Capture a plate or nutrition label
+                  {initialMode === "label"
+                    ? "Capture a Nutrition Facts label"
+                    : "Capture a plate or nutrition label"}
                 </p>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  Photos are resized to 768px on your device before AI analysis
-                  for fast mobile tracking.
+                  {initialMode === "label"
+                    ? "Keep the nutrition panel well-lit and flat for accurate calorie and macro reading."
+                    : "Photos are resized to 768px on your device before AI analysis for fast mobile tracking."}
                 </p>
               </div>
 
